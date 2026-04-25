@@ -1,0 +1,276 @@
+version: "3.9"
+
+# ============================================================
+# Multi-Cloud Disaster Recovery System — Local Dev Environment
+# Simulates: API Service, Health Service, Replication Service,
+#            PostgreSQL (AWS RDS sim), Azure SQL (sim), Redis
+# ============================================================
+
+networks:
+  mcdr-network:
+    driver: bridge
+    ipam:
+      config:
+        - subnet: 172.20.0.0/16
+
+volumes:
+  postgres-primary-data:
+  postgres-secondary-data:
+  redis-data:
+  prometheus-data:
+  grafana-data:
+
+services:
+
+  # ─────────────────────────────────────────────
+  # PRIMARY DATABASE (simulates AWS RDS)
+  # ─────────────────────────────────────────────
+  postgres-primary:
+    image: postgres:15-alpine
+    container_name: mcdr-postgres-primary
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: mcdr_db
+      POSTGRES_USER: mcdr_admin
+      POSTGRES_PASSWORD: ${DB_PASSWORD:-mcdr_secure_pass_2024}
+      POSTGRES_REPLICATION_MODE: master
+      POSTGRES_REPLICATION_USER: replicator
+      POSTGRES_REPLICATION_PASSWORD: ${REPLICATION_PASSWORD:-repl_pass_2024}
+    ports:
+      - "5432:5432"
+    volumes:
+      - postgres-primary-data:/var/lib/postgresql/data
+      - ./scripts/init-primary-db.sql:/docker-entrypoint-initdb.d/init.sql:ro
+    networks:
+      mcdr-network:
+        ipv4_address: 172.20.0.10
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U mcdr_admin -d mcdr_db"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  # ─────────────────────────────────────────────
+  # SECONDARY DATABASE (simulates Azure SQL)
+  # ─────────────────────────────────────────────
+  postgres-secondary:
+    image: postgres:15-alpine
+    container_name: mcdr-postgres-secondary
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: mcdr_db
+      POSTGRES_USER: mcdr_admin
+      POSTGRES_PASSWORD: ${DB_PASSWORD:-mcdr_secure_pass_2024}
+    ports:
+      - "5433:5432"
+    volumes:
+      - postgres-secondary-data:/var/lib/postgresql/data
+    networks:
+      mcdr-network:
+        ipv4_address: 172.20.0.11
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U mcdr_admin -d mcdr_db"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  # ─────────────────────────────────────────────
+  # REDIS (session store / cache)
+  # ─────────────────────────────────────────────
+  redis:
+    image: redis:7-alpine
+    container_name: mcdr-redis
+    restart: unless-stopped
+    ports:
+      - "6379:6379"
+    volumes:
+      - redis-data:/data
+    networks:
+      mcdr-network:
+        ipv4_address: 172.20.0.12
+    command: redis-server --appendonly yes --requirepass ${REDIS_PASSWORD:-redis_pass_2024}
+    healthcheck:
+      test: ["CMD", "redis-cli", "--no-auth-warning", "-a", "${REDIS_PASSWORD:-redis_pass_2024}", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  # ─────────────────────────────────────────────
+  # API SERVICE (Primary microservice)
+  # ─────────────────────────────────────────────
+  api-service:
+    build:
+      context: ./app/api-service
+      dockerfile: Dockerfile
+    container_name: mcdr-api-service
+    restart: unless-stopped
+    environment:
+      CLOUD_PROVIDER: aws
+      APP_ENV: development
+      DB_HOST: postgres-primary
+      DB_PORT: 5432
+      DB_NAME: mcdr_db
+      DB_USER: mcdr_admin
+      DB_PASSWORD: ${DB_PASSWORD:-mcdr_secure_pass_2024}
+      REDIS_HOST: redis
+      REDIS_PORT: 6379
+      REDIS_PASSWORD: ${REDIS_PASSWORD:-redis_pass_2024}
+      SECRET_KEY: ${SECRET_KEY:-dev_secret_key_change_in_prod}
+      LOG_LEVEL: INFO
+    ports:
+      - "8000:8000"
+    depends_on:
+      postgres-primary:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    networks:
+      mcdr-network:
+        ipv4_address: 172.20.0.20
+    volumes:
+      - ./app/api-service:/app
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8000/health"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
+
+  # ─────────────────────────────────────────────
+  # HEALTH SERVICE (Health check aggregator)
+  # ─────────────────────────────────────────────
+  health-service:
+    build:
+      context: ./app/health-service
+      dockerfile: Dockerfile
+    container_name: mcdr-health-service
+    restart: unless-stopped
+    environment:
+      APP_ENV: development
+      AWS_PRIMARY_URL: http://api-service:8000
+      AZURE_SECONDARY_URL: http://api-service-secondary:8000
+      CHECK_INTERVAL: 30
+      FAILURE_THRESHOLD: 3
+      DB_HOST: postgres-primary
+      DB_USER: mcdr_admin
+      DB_PASSWORD: ${DB_PASSWORD:-mcdr_secure_pass_2024}
+      DB_NAME: mcdr_db
+      REDIS_HOST: redis
+      REDIS_PASSWORD: ${REDIS_PASSWORD:-redis_pass_2024}
+      ALERT_EMAIL: ${ALERT_EMAIL:-admin@yourdomain.com}
+      LOG_LEVEL: INFO
+    ports:
+      - "8001:8001"
+    depends_on:
+      api-service:
+        condition: service_healthy
+    networks:
+      mcdr-network:
+        ipv4_address: 172.20.0.21
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8001/health"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+
+  # ─────────────────────────────────────────────
+  # REPLICATION SERVICE (Data sync AWS → Azure)
+  # ─────────────────────────────────────────────
+  replication-service:
+    build:
+      context: ./app/replication-service
+      dockerfile: Dockerfile
+    container_name: mcdr-replication-service
+    restart: unless-stopped
+    environment:
+      APP_ENV: development
+      SOURCE_DB_HOST: postgres-primary
+      SOURCE_DB_PORT: 5432
+      SOURCE_DB_NAME: mcdr_db
+      SOURCE_DB_USER: mcdr_admin
+      SOURCE_DB_PASSWORD: ${DB_PASSWORD:-mcdr_secure_pass_2024}
+      TARGET_DB_HOST: postgres-secondary
+      TARGET_DB_PORT: 5432
+      TARGET_DB_NAME: mcdr_db
+      TARGET_DB_USER: mcdr_admin
+      TARGET_DB_PASSWORD: ${DB_PASSWORD:-mcdr_secure_pass_2024}
+      REPLICATION_INTERVAL: 60
+      BATCH_SIZE: 1000
+      LOG_LEVEL: INFO
+    ports:
+      - "8002:8002"
+    depends_on:
+      postgres-primary:
+        condition: service_healthy
+      postgres-secondary:
+        condition: service_healthy
+    networks:
+      mcdr-network:
+        ipv4_address: 172.20.0.22
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8002/health"]
+      interval: 20s
+      timeout: 5s
+      retries: 3
+
+  # ─────────────────────────────────────────────
+  # PROMETHEUS (Metrics collection)
+  # ─────────────────────────────────────────────
+  prometheus:
+    image: prom/prometheus:v2.47.0
+    container_name: mcdr-prometheus
+    restart: unless-stopped
+    ports:
+      - "9090:9090"
+    volumes:
+      - ./monitoring/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - prometheus-data:/prometheus
+    networks:
+      mcdr-network:
+        ipv4_address: 172.20.0.30
+    command:
+      - '--config.file=/etc/prometheus/prometheus.yml'
+      - '--storage.tsdb.path=/prometheus'
+      - '--storage.tsdb.retention.time=15d'
+      - '--web.enable-lifecycle'
+
+  # ─────────────────────────────────────────────
+  # GRAFANA (Visualization dashboard)
+  # ─────────────────────────────────────────────
+  grafana:
+    image: grafana/grafana:10.1.0
+    container_name: mcdr-grafana
+    restart: unless-stopped
+    ports:
+      - "3000:3000"
+    environment:
+      GF_SECURITY_ADMIN_USER: admin
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_PASSWORD:-admin_2024}
+      GF_USERS_ALLOW_SIGN_UP: "false"
+    volumes:
+      - grafana-data:/var/lib/grafana
+      - ./monitoring/grafana-datasources.yml:/etc/grafana/provisioning/datasources/datasources.yml:ro
+    networks:
+      mcdr-network:
+        ipv4_address: 172.20.0.31
+    depends_on:
+      - prometheus
+
+  # ─────────────────────────────────────────────
+  # NGINX (API Gateway / reverse proxy)
+  # ─────────────────────────────────────────────
+  nginx:
+    image: nginx:1.25-alpine
+    container_name: mcdr-nginx
+    restart: unless-stopped
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./monitoring/nginx.conf:/etc/nginx/nginx.conf:ro
+    networks:
+      mcdr-network:
+        ipv4_address: 172.20.0.40
+    depends_on:
+      - api-service
+      - health-service

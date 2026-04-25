@@ -1,0 +1,110 @@
+# ============================================================
+# Multi-Cloud DR — Replication Service Deployment
+# Runs on both EKS (reads from RDS) and AKS (reads from Azure SQL)
+# Only ONE instance needed — single writer prevents conflicts
+# ============================================================
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: replication-service
+  namespace: mcdr
+  labels:
+    app: replication-service
+    version: "1.0.0"
+    app.kubernetes.io/part-of: multi-cloud-dr
+spec:
+  replicas: 1   # Single instance — prevents duplicate replication
+  selector:
+    matchLabels:
+      app: replication-service
+  strategy:
+    type: Recreate   # Stop old pod before starting new (single instance)
+  template:
+    metadata:
+      labels:
+        app: replication-service
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port:   "8002"
+        prometheus.io/path:   "/status"
+    spec:
+      terminationGracePeriodSeconds: 60   # Allow in-flight sync to complete
+      containers:
+        - name: replication-service
+          image: your-dockerhub-user/mcdr-replication-service:latest
+          imagePullPolicy: Always
+          ports:
+            - name: http
+              containerPort: 8002
+          env:
+            - name: SOURCE_DB_HOST
+              value: "postgres-primary"
+            - name: SOURCE_DB_PORT
+              value: "5432"
+            - name: SOURCE_DB_NAME
+              value: "mcdr_db"
+            - name: SOURCE_DB_USER
+              value: "mcdr_admin"
+            - name: SOURCE_DB_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: mcdr-db-secret
+                  key: DB_PASSWORD
+            - name: TARGET_DB_HOST
+              value: "AZURE_SQL_HOST"   # e.g., mcdr-sql-abc123.database.windows.net
+            - name: TARGET_DB_PORT
+              value: "5432"
+            - name: TARGET_DB_NAME
+              value: "mcdr_db"
+            - name: TARGET_DB_USER
+              value: "mcdr_admin"
+            - name: TARGET_DB_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: mcdr-db-secret
+                  key: DB_PASSWORD
+            - name: REPLICATION_INTERVAL
+              value: "60"
+            - name: BATCH_SIZE
+              value: "1000"
+            - name: MAX_LAG_SECONDS
+              value: "300"
+            - name: LOG_LEVEL
+              value: "INFO"
+          resources:
+            requests:
+              cpu:    "100m"
+              memory: "256Mi"
+            limits:
+              cpu:    "500m"
+              memory: "512Mi"
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: 8002
+            initialDelaySeconds: 20
+            periodSeconds: 30
+            timeoutSeconds: 10
+            failureThreshold: 3
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: 8002
+            initialDelaySeconds: 15
+            periodSeconds: 20
+            timeoutSeconds: 10
+          securityContext:
+            allowPrivilegeEscalation: false
+            runAsNonRoot: true
+            runAsUser: 1000
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+          volumeMounts:
+            - name: tmp-volume
+              mountPath: /tmp
+      volumes:
+        - name: tmp-volume
+          emptyDir: {}
+      imagePullSecrets:
+        - name: dockerhub-secret

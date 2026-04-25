@@ -1,0 +1,42 @@
+# ============================================================
+# Multi-Cloud DR — Terraform Variable Values (EXAMPLE)
+# Copy to terraform.tfvars and fill in your real values.
+# NEVER commit terraform.tfvars to version control!
+# ============================================================
+
+# General
+project_name = "mcdr"
+environment  = "production"
+domain_name  = "yourdomain.com"
+alert_email  = "devops@yourdomain.com"
+
+# AWS
+aws_region             = "us-east-1"
+aws_vpc_cidr           = "10.0.0.0/16"
+aws_availability_zones = ["us-east-1a", "us-east-1b", "us-east-1c"]
+
+# EKS
+eks_node_instance_type = "t3.medium"
+eks_node_min_size      = 2
+eks_node_max_size      = 10
+eks_node_desired_size  = 3
+use_spot_instances     = true
+
+# AWS RDS
+aws_db_instance_class = "db.t3.medium"
+
+# Database (shared)
+db_name     = "mcdr_db"
+db_username = "mcdr_admin"
+db_password = "CHANGE_ME_secure_pass_2024!"   # Min 12 chars
+
+# Azure
+azure_subscription_id = "xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx"
+azure_location        = "East US"
+azure_vnet_cidr       = "10.1.0.0/16"
+
+# AKS
+aks_node_vm_size   = "Standard_D2s_v3"
+aks_node_min_count = 1
+aks_node_max_count = 5
+azure_standby_mode = true    # Keep Azure minimal when not active

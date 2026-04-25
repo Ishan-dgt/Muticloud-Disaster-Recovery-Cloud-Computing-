@@ -1,0 +1,50 @@
+# Secrets & credentials — NEVER commit these
+.env
+*.tfvars
+!*.tfvars.example
+*.pem
+*.key
+*.p12
+*.pfx
+kubeconfig
+.kube/
+
+# Terraform
+.terraform/
+.terraform.lock.hcl
+terraform.tfstate
+terraform.tfstate.backup
+*.tfplan
+crash.log
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+dist/
+build/
+.pytest_cache/
+.coverage
+coverage.xml
+htmlcov/
+
+# Docker
+.dockerignore
+
+# OS & editors
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+*.swp
+*.swo
+
+# Logs
+*.log
+/var/log/
+
+# Temp files
+/tmp/
+*.tmp

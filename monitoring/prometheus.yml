@@ -1,0 +1,84 @@
+# ============================================================
+# Multi-Cloud DR — Prometheus Configuration
+# Scrapes metrics from all microservices + node exporters
+# ============================================================
+
+global:
+  scrape_interval:     15s
+  evaluation_interval: 15s
+  external_labels:
+    monitor: 'mcdr-prometheus'
+    environment: 'production'
+
+# Alertmanager (optional — wire up to send alerts)
+alerting:
+  alertmanagers:
+    - static_configs:
+        - targets: []  # e.g., ['alertmanager:9093']
+
+# Load alerting rules
+rule_files:
+  - "alerts.yml"
+
+# ─────────────────────────────────────────────
+# SCRAPE CONFIGS
+# ─────────────────────────────────────────────
+scrape_configs:
+
+  # Prometheus self-monitoring
+  - job_name: 'prometheus'
+    static_configs:
+      - targets: ['localhost:9090']
+
+  # API Service
+  - job_name: 'api-service'
+    metrics_path: '/metrics'
+    scrape_interval: 15s
+    static_configs:
+      - targets: ['api-service:8000']
+        labels:
+          cloud: 'aws'
+          service: 'api-service'
+
+  # Health Service
+  - job_name: 'health-service'
+    metrics_path: '/metrics'
+    scrape_interval: 30s
+    static_configs:
+      - targets: ['health-service:8001']
+        labels:
+          service: 'health-service'
+
+  # Replication Service
+  - job_name: 'replication-service'
+    metrics_path: '/status'
+    scrape_interval: 60s
+    static_configs:
+      - targets: ['replication-service:8002']
+        labels:
+          service: 'replication-service'
+
+  # Node Exporter (if running on VM)
+  - job_name: 'node-exporter'
+    scrape_interval: 30s
+    static_configs:
+      - targets: ['node-exporter:9100']
+        labels:
+          environment: 'local'
+
+  # PostgreSQL Exporter
+  - job_name: 'postgres-primary'
+    scrape_interval: 30s
+    static_configs:
+      - targets: ['postgres-exporter:9187']
+        labels:
+          db: 'primary'
+          cloud: 'aws'
+
+  # Redis Exporter
+  - job_name: 'redis'
+    scrape_interval: 30s
+    static_configs:
+      - targets: ['redis-exporter:9121']
+        labels:
+          service: 'redis'

@@ -1,0 +1,194 @@
+# ============================================================
+# Multi-Cloud DR — Alerting Rules
+# Compatible with Prometheus Alertmanager format.
+# CloudWatch equivalents are configured via Terraform.
+# ============================================================
+
+groups:
+
+  # ─────────────────────────────────────────────
+  # AVAILABILITY ALERTS
+  # ─────────────────────────────────────────────
+  - name: availability
+    rules:
+
+      - alert: PrimaryEndpointDown
+        expr: mcdr_endpoint_up{cloud="aws"} == 0
+        for: 1m
+        labels:
+          severity: critical
+          team: devops
+        annotations:
+          summary: "AWS primary endpoint is DOWN"
+          description: >
+            The AWS primary API endpoint has been unreachable for more than 1 minute.
+            Automatic failover may have triggered.
+            Check: {{ $labels.cloud }} | Value: {{ $value }}
+          runbook: "https://wiki.yourdomain.com/runbooks/aws-primary-down"
+
+      - alert: SecondaryEndpointDown
+        expr: mcdr_endpoint_up{cloud="azure"} == 0
+        for: 5m
+        labels:
+          severity: warning
+          team: devops
+        annotations:
+          summary: "Azure secondary endpoint is DOWN"
+          description: >
+            Azure secondary is unreachable. If failover is active, this is CRITICAL.
+            Failover active: {{ mcdr_failover_active }}
+
+      - alert: BothEndpointsDown
+        expr: mcdr_endpoint_up{cloud="aws"} == 0 and mcdr_endpoint_up{cloud="azure"} == 0
+        for: 30s
+        labels:
+          severity: critical
+          pagerduty: "true"
+        annotations:
+          summary: "🔴 CRITICAL: BOTH clouds are DOWN"
+          description: >
+            Both AWS and Azure endpoints are unreachable.
+            This is a total service outage. Immediate manual intervention required.
+
+  # ─────────────────────────────────────────────
+  # PERFORMANCE ALERTS
+  # ─────────────────────────────────────────────
+  - name: performance
+    rules:
+
+      - alert: HighResponseTime
+        expr: mcdr_response_time_ms{cloud="aws"} > 3000
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "AWS API response time is high"
+          description: "Response time {{ $value }}ms exceeds 3000ms threshold for 5 minutes."
+
+      - alert: CriticalResponseTime
+        expr: mcdr_response_time_ms{cloud="aws"} > 10000
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: "AWS API response time critically high (>10s)"
+          description: "Response time {{ $value }}ms. Service may be failing."
+
+  # ─────────────────────────────────────────────
+  # REPLICATION ALERTS
+  # ─────────────────────────────────────────────
+  - name: replication
+    rules:
+
+      - alert: ReplicationLagHigh
+        expr: mcdr_replication_lag_seconds > 300
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Replication lag exceeds 5 minutes"
+          description: >
+            Data replication lag is {{ $value }}s (threshold: 300s).
+            Azure secondary may be falling behind. Check replication service.
+
+      - alert: ReplicationLagCritical
+        expr: mcdr_replication_lag_seconds > 900
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: "🔴 Replication lag exceeds 15 minutes"
+          description: >
+            CRITICAL: Replication lag is {{ $value }}s. Azure data is significantly stale.
+            Failover to Azure would result in data loss of >15 minutes.
+
+      - alert: ReplicationServiceDown
+        expr: up{job="replication-service"} == 0
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Replication service is not running"
+          description: >
+            The replication service pod is down. No data is being synced to Azure.
+            Restart: kubectl rollout restart deployment/replication-service -n mcdr
+
+  # ─────────────────────────────────────────────
+  # FAILOVER ALERTS
+  # ─────────────────────────────────────────────
+  - name: failover
+    rules:
+
+      - alert: FailoverActive
+        expr: mcdr_failover_active == 1
+        for: 0m
+        labels:
+          severity: critical
+          pagerduty: "true"
+        annotations:
+          summary: "🚨 FAILOVER IS ACTIVE — Traffic on Azure"
+          description: >
+            The system has failed over to Azure. AWS primary is unavailable.
+            Monitor AWS recovery and prepare to failback when stable.
+            Failback command: ./scripts/failover.sh --failback
+
+      - alert: FailoverResolved
+        expr: mcdr_failover_active == 0
+        for: 0m
+        labels:
+          severity: info
+        annotations:
+          summary: "✅ Failover resolved — Traffic restored to AWS"
+          description: "AWS primary has recovered and traffic has been failed back."
+
+  # ─────────────────────────────────────────────
+  # KUBERNETES ALERTS
+  # ─────────────────────────────────────────────
+  - name: kubernetes
+    rules:
+
+      - alert: PodCrashLooping
+        expr: |
+          rate(kube_pod_container_status_restarts_total{namespace="mcdr"}[5m]) > 0
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Pod {{ $labels.pod }} is crash looping"
+          description: "Pod {{ $labels.pod }} in namespace {{ $labels.namespace }} is restarting frequently."
+
+      - alert: PodNotReady
+        expr: |
+          kube_pod_status_ready{namespace="mcdr", condition="true"} == 0
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Pod {{ $labels.pod }} not ready"
+          description: "Pod {{ $labels.pod }} has been not ready for 5 minutes."
+
+      - alert: DeploymentReplicasMismatch
+        expr: |
+          kube_deployment_spec_replicas{namespace="mcdr"} !=
+          kube_deployment_status_replicas_available{namespace="mcdr"}
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Deployment {{ $labels.deployment }} replica mismatch"
+          description: >
+            Deployment {{ $labels.deployment }} has {{ $value }} available replicas,
+            expected {{ kube_deployment_spec_replicas }}.
+
+      - alert: HPAMaxReplicasReached
+        expr: |
+          kube_horizontalpodautoscaler_status_current_replicas{namespace="mcdr"} ==
+          kube_horizontalpodautoscaler_spec_max_replicas{namespace="mcdr"}
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "HPA {{ $labels.horizontalpodautoscaler }} at max replicas"
+          description: >
+            HPA has reached its maximum replica count. System may be under load
+            and cannot scale further. Consider increasing maxReplicas.

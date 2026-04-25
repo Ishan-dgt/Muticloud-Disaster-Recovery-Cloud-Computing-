@@ -1,0 +1,129 @@
+# ============================================================
+# Multi-Cloud DR — Health Service Deployment
+# ============================================================
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: health-service
+  namespace: mcdr
+  labels:
+    app: health-service
+    version: "1.0.0"
+    app.kubernetes.io/part-of: multi-cloud-dr
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: health-service
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 1
+      maxUnavailable: 0
+  template:
+    metadata:
+      labels:
+        app: health-service
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port:   "8001"
+        prometheus.io/path:   "/metrics"
+    spec:
+      terminationGracePeriodSeconds: 30
+      affinity:
+        podAntiAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 100
+              podAffinityTerm:
+                labelSelector:
+                  matchExpressions:
+                    - key: app
+                      operator: In
+                      values: [health-service]
+                topologyKey: kubernetes.io/hostname
+      containers:
+        - name: health-service
+          image: your-dockerhub-user/mcdr-health-service:latest
+          imagePullPolicy: Always
+          ports:
+            - name: http
+              containerPort: 8001
+          env:
+            - name: AWS_PRIMARY_URL
+              value: "http://api-service.mcdr.svc.cluster.local:8000"
+            - name: AZURE_SECONDARY_URL
+              value: "http://AZURE_LB_IP"   # populated by failover script
+            - name: CHECK_INTERVAL
+              value: "30"
+            - name: FAILURE_THRESHOLD
+              value: "3"
+            - name: DB_HOST
+              value: "postgres-primary"
+            - name: DB_USER
+              value: "mcdr_admin"
+            - name: DB_NAME
+              value: "mcdr_db"
+            - name: DB_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: mcdr-db-secret
+                  key: DB_PASSWORD
+            - name: REDIS_HOST
+              value: "redis"
+            - name: REDIS_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: mcdr-db-secret
+                  key: REDIS_PASSWORD
+            - name: LOG_LEVEL
+              value: "INFO"
+          resources:
+            requests:
+              cpu:    "100m"
+              memory: "128Mi"
+            limits:
+              cpu:    "500m"
+              memory: "256Mi"
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: 8001
+            initialDelaySeconds: 15
+            periodSeconds: 15
+            timeoutSeconds: 5
+            failureThreshold: 3
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: 8001
+            initialDelaySeconds: 10
+            periodSeconds: 10
+            timeoutSeconds: 5
+          securityContext:
+            allowPrivilegeEscalation: false
+            runAsNonRoot: true
+            runAsUser: 1000
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+          volumeMounts:
+            - name: tmp-volume
+              mountPath: /tmp
+      volumes:
+        - name: tmp-volume
+          emptyDir: {}
+      imagePullSecrets:
+        - name: dockerhub-secret
+
+---
+# Pod Disruption Budget for health-service
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: health-service-pdb
+  namespace: mcdr
+spec:
+  minAvailable: 1
+  selector:
+    matchLabels:
+      app: health-service

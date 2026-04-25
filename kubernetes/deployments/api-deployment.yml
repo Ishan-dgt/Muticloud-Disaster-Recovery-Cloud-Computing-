@@ -1,0 +1,230 @@
+# ============================================================
+# Multi-Cloud DR — API Service Deployment
+# Runs on both EKS (primary) and AKS (secondary).
+# CLOUD_PROVIDER env var distinguishes behavior at runtime.
+# ============================================================
+
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: mcdr-api-service
+  namespace: mcdr
+  labels:
+    app: api-service
+    app.kubernetes.io/part-of: multi-cloud-dr
+
+---
+# ConfigMap — non-sensitive runtime configuration
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: mcdr-api-config
+  namespace: mcdr
+data:
+  APP_ENV:       "production"
+  LOG_LEVEL:     "INFO"
+  DB_PORT:       "5432"
+  REDIS_PORT:    "6379"
+  # Override CLOUD_PROVIDER per cluster via patch or Kustomize
+
+---
+# Secret — sensitive credentials (use Sealed Secrets or
+# External Secrets Operator in production for real secret management)
+apiVersion: v1
+kind: Secret
+metadata:
+  name: mcdr-db-secret
+  namespace: mcdr
+  annotations:
+    # In production replace with: external-secrets.io/backend: aws-secrets-manager
+    note: "Replace with External Secrets Operator in production"
+type: Opaque
+stringData:
+  DB_PASSWORD:    "REPLACE_WITH_REAL_PASSWORD"   # injected by CI/CD
+  REDIS_PASSWORD: "REPLACE_WITH_REAL_PASSWORD"
+  SECRET_KEY:     "REPLACE_WITH_REAL_SECRET_KEY"
+
+---
+# Deployment
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: api-service
+  namespace: mcdr
+  labels:
+    app:     api-service
+    version: "1.0.0"
+    cloud:   aws                         # Override to "azure" in AKS overlay
+    app.kubernetes.io/part-of: multi-cloud-dr
+  annotations:
+    deployment.kubernetes.io/revision: "1"
+spec:
+  replicas: 3                            # 3 on primary, 1 on standby
+  selector:
+    matchLabels:
+      app: api-service
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge:       1
+      maxUnavailable: 0                  # Zero-downtime rolling updates
+
+  template:
+    metadata:
+      labels:
+        app:     api-service
+        version: "1.0.0"
+      annotations:
+        # Force pod restart when ConfigMap/Secret changes
+        checksum/config: "{{ .Values.configChecksum }}"
+        # Prometheus scraping
+        prometheus.io/scrape: "true"
+        prometheus.io/port:   "8000"
+        prometheus.io/path:   "/metrics"
+
+    spec:
+      serviceAccountName: mcdr-api-service
+      terminationGracePeriodSeconds: 30
+
+      # Anti-affinity: spread pods across nodes for HA
+      affinity:
+        podAntiAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 100
+              podAffinityTerm:
+                labelSelector:
+                  matchExpressions:
+                    - key: app
+                      operator: In
+                      values: [api-service]
+                topologyKey: kubernetes.io/hostname
+
+      # Tolerate Spot/preemptible nodes (with lower priority)
+      tolerations:
+        - key: "kubernetes.azure.com/scalesetpriority"
+          operator: "Equal"
+          value: "spot"
+          effect: "NoSchedule"
+
+      containers:
+        - name: api-service
+          image: your-dockerhub-user/mcdr-api-service:latest   # CI/CD replaces :latest with SHA
+          imagePullPolicy: Always
+          ports:
+            - name: http
+              containerPort: 8000
+              protocol: TCP
+
+          # Environment from ConfigMap
+          envFrom:
+            - configMapRef:
+                name: mcdr-api-config
+
+          # Sensitive environment from Secret
+          env:
+            - name: CLOUD_PROVIDER
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.labels['cloud']   # Reads from pod label
+
+            - name: DB_HOST
+              value: "postgres-primary"               # Adjust per cloud
+
+            - name: REDIS_HOST
+              value: "redis"
+
+            - name: DB_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: mcdr-db-secret
+                  key: DB_PASSWORD
+
+            - name: REDIS_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: mcdr-db-secret
+                  key: REDIS_PASSWORD
+
+            - name: SECRET_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: mcdr-db-secret
+                  key: SECRET_KEY
+
+            - name: DB_USER
+              value: "mcdr_admin"
+
+            - name: DB_NAME
+              value: "mcdr_db"
+
+          # Resource requests & limits
+          resources:
+            requests:
+              cpu:    "200m"
+              memory: "256Mi"
+            limits:
+              cpu:    "1000m"
+              memory: "512Mi"
+
+          # Liveness probe — restart if process is stuck
+          livenessProbe:
+            httpGet:
+              path: /health/live
+              port: 8000
+            initialDelaySeconds: 20
+            periodSeconds:       15
+            timeoutSeconds:      5
+            failureThreshold:    3
+
+          # Readiness probe — only route traffic when DB is up
+          readinessProbe:
+            httpGet:
+              path: /health/ready
+              port: 8000
+            initialDelaySeconds: 10
+            periodSeconds:       10
+            timeoutSeconds:      5
+            failureThreshold:    3
+            successThreshold:    1
+
+          # Startup probe — give extra time on cold start
+          startupProbe:
+            httpGet:
+              path: /health/live
+              port: 8000
+            failureThreshold:    30
+            periodSeconds:       5
+
+          # Security context
+          securityContext:
+            allowPrivilegeEscalation: false
+            runAsNonRoot:             true
+            runAsUser:                1000
+            readOnlyRootFilesystem:   true
+            capabilities:
+              drop: [ALL]
+
+          volumeMounts:
+            - name: tmp-volume
+              mountPath: /tmp
+
+      volumes:
+        - name: tmp-volume
+          emptyDir: {}
+
+      # Pull images without rate-limiting (for Docker Hub)
+      imagePullSecrets:
+        - name: dockerhub-secret
+
+---
+# Pod Disruption Budget — ensures at least 2 pods are always up
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: api-service-pdb
+  namespace: mcdr
+spec:
+  minAvailable: 2
+  selector:
+    matchLabels:
+      app: api-service

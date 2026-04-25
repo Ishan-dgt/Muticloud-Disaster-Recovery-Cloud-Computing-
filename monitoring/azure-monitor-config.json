@@ -1,0 +1,161 @@
+{
+  "_comment": "Multi-Cloud DR — Azure Monitor Configuration",
+  "_description": "Apply via Azure CLI or Terraform azurerm_monitor_* resources",
+
+  "workspaceConfig": {
+    "name": "mcdr-log-analytics",
+    "sku": "PerGB2018",
+    "retentionDays": 30
+  },
+
+  "diagnosticSettings": [
+    {
+      "resource": "aks-cluster",
+      "name": "mcdr-aks-diagnostics",
+      "logs": [
+        { "category": "kube-apiserver",          "enabled": true, "retentionDays": 7 },
+        { "category": "kube-audit",              "enabled": true, "retentionDays": 30 },
+        { "category": "kube-audit-admin",        "enabled": true, "retentionDays": 30 },
+        { "category": "kube-controller-manager", "enabled": true, "retentionDays": 7 },
+        { "category": "kube-scheduler",          "enabled": true, "retentionDays": 7 },
+        { "category": "cluster-autoscaler",      "enabled": true, "retentionDays": 7 },
+        { "category": "guard",                   "enabled": true, "retentionDays": 30 }
+      ],
+      "metrics": [
+        { "category": "AllMetrics", "enabled": true, "retentionDays": 30 }
+      ]
+    },
+    {
+      "resource": "azure-sql",
+      "name": "mcdr-sql-diagnostics",
+      "logs": [
+        { "category": "SQLInsights",        "enabled": true, "retentionDays": 7 },
+        { "category": "AutomaticTuning",    "enabled": true, "retentionDays": 7 },
+        { "category": "QueryStoreRuntime",  "enabled": true, "retentionDays": 7 },
+        { "category": "Errors",             "enabled": true, "retentionDays": 30 },
+        { "category": "DatabaseWaitStatistics", "enabled": true, "retentionDays": 7 }
+      ],
+      "metrics": [
+        { "category": "Basic",      "enabled": true, "retentionDays": 30 },
+        { "category": "InstanceAndAppAdvanced", "enabled": true, "retentionDays": 7 }
+      ]
+    }
+  ],
+
+  "alertRules": [
+    {
+      "name": "mcdr-aks-node-cpu-high",
+      "description": "AKS node CPU usage exceeds 85%",
+      "severity": 2,
+      "enabled": true,
+      "criteria": {
+        "metricName": "node_cpu_usage_percentage",
+        "namespace": "Microsoft.ContainerService/managedClusters",
+        "operator": "GreaterThan",
+        "threshold": 85,
+        "timeAggregation": "Average",
+        "windowSize": "PT15M",
+        "frequency": "PT5M"
+      },
+      "actions": ["email", "webhook"]
+    },
+    {
+      "name": "mcdr-aks-pod-restart-high",
+      "description": "Pod restart count is high — possible crash loop",
+      "severity": 1,
+      "enabled": true,
+      "criteria": {
+        "metricName": "kube_pod_container_status_restarts_total",
+        "namespace": "Insights.Container/pods",
+        "operator": "GreaterThan",
+        "threshold": 5,
+        "timeAggregation": "Total",
+        "windowSize": "PT10M",
+        "frequency": "PT5M"
+      },
+      "actions": ["email", "webhook"]
+    },
+    {
+      "name": "mcdr-sql-dtu-critical",
+      "description": "Azure SQL DTU consumption above 90%",
+      "severity": 1,
+      "enabled": true,
+      "criteria": {
+        "metricName": "dtu_consumption_percent",
+        "namespace": "Microsoft.Sql/servers/databases",
+        "operator": "GreaterThan",
+        "threshold": 90,
+        "timeAggregation": "Average",
+        "windowSize": "PT10M",
+        "frequency": "PT5M"
+      },
+      "actions": ["email", "webhook", "pagerduty"]
+    },
+    {
+      "name": "mcdr-sql-connection-failed",
+      "description": "Azure SQL connection failures detected",
+      "severity": 2,
+      "enabled": true,
+      "criteria": {
+        "metricName": "connection_failed",
+        "namespace": "Microsoft.Sql/servers/databases",
+        "operator": "GreaterThan",
+        "threshold": 10,
+        "timeAggregation": "Total",
+        "windowSize": "PT5M",
+        "frequency": "PT1M"
+      },
+      "actions": ["email"]
+    },
+    {
+      "name": "mcdr-storage-availability",
+      "description": "Blob Storage availability below 99.9%",
+      "severity": 1,
+      "enabled": true,
+      "criteria": {
+        "metricName": "Availability",
+        "namespace": "Microsoft.Storage/storageAccounts",
+        "operator": "LessThan",
+        "threshold": 99.9,
+        "timeAggregation": "Average",
+        "windowSize": "PT5M",
+        "frequency": "PT1M"
+      },
+      "actions": ["email", "pagerduty"]
+    }
+  ],
+
+  "actionGroups": [
+    {
+      "name": "mcdr-devops-team",
+      "shortName": "mcdr-ops",
+      "emailReceivers": [
+        { "name": "DevOps Lead",  "emailAddress": "devops@yourdomain.com" },
+        { "name": "On-Call Engineer", "emailAddress": "oncall@yourdomain.com" }
+      ],
+      "webhookReceivers": [
+        {
+          "name": "PagerDuty",
+          "serviceUri": "https://events.pagerduty.com/integration/XXXX/enqueue"
+        },
+        {
+          "name": "Slack",
+          "serviceUri": "https://hooks.slack.com/services/XXXX/YYYY/ZZZZ"
+        }
+      ]
+    }
+  ],
+
+  "dashboards": [
+    {
+      "name": "MCDR-Azure-Overview",
+      "tiles": [
+        { "type": "metric", "resource": "aks", "metric": "node_cpu_usage_percentage",  "title": "AKS Node CPU %" },
+        { "type": "metric", "resource": "aks", "metric": "node_memory_rss_percentage", "title": "AKS Node Memory %" },
+        { "type": "metric", "resource": "sql", "metric": "dtu_consumption_percent",    "title": "SQL DTU %" },
+        { "type": "metric", "resource": "sql", "metric": "connection_successful",       "title": "SQL Connections" },
+        { "type": "log",    "query": "AzureDiagnostics | where Category == 'kube-audit' | summarize count() by bin(TimeGenerated, 5m)", "title": "K8s Audit Events" }
+      ]
+    }
+  ]
+}

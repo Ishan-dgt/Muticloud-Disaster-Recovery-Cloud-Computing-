@@ -1,0 +1,114 @@
+# ============================================================
+# Multi-Cloud DR — Kubernetes Services
+# ============================================================
+
+# ─────────────────────────────────────────────
+# API Service — ClusterIP (internal) + LoadBalancer (external)
+# ─────────────────────────────────────────────
+apiVersion: v1
+kind: Service
+metadata:
+  name: api-service
+  namespace: mcdr
+  labels:
+    app: api-service
+    app.kubernetes.io/part-of: multi-cloud-dr
+  annotations:
+    # AWS EKS: creates NLB with cross-zone load balancing
+    service.beta.kubernetes.io/aws-load-balancer-type: "nlb"
+    service.beta.kubernetes.io/aws-load-balancer-cross-zone-load-balancing-enabled: "true"
+    service.beta.kubernetes.io/aws-load-balancer-scheme: "internet-facing"
+    # Azure AKS: set to internal for secondary cluster
+    # service.beta.kubernetes.io/azure-load-balancer-internal: "false"
+spec:
+  type: LoadBalancer
+  selector:
+    app: api-service
+  ports:
+    - name: http
+      protocol: TCP
+      port: 80
+      targetPort: 8000
+    - name: https
+      protocol: TCP
+      port: 443
+      targetPort: 8000
+  sessionAffinity: None
+  externalTrafficPolicy: Local   # Preserves client IP, reduces hops
+
+---
+# API Service — Internal ClusterIP (for service-to-service communication)
+apiVersion: v1
+kind: Service
+metadata:
+  name: api-service-internal
+  namespace: mcdr
+  labels:
+    app: api-service
+spec:
+  type: ClusterIP
+  selector:
+    app: api-service
+  ports:
+    - name: http
+      protocol: TCP
+      port: 8000
+      targetPort: 8000
+
+---
+# Health Service — ClusterIP (only internal access needed)
+apiVersion: v1
+kind: Service
+metadata:
+  name: health-service
+  namespace: mcdr
+  labels:
+    app: health-service
+    app.kubernetes.io/part-of: multi-cloud-dr
+spec:
+  type: ClusterIP
+  selector:
+    app: health-service
+  ports:
+    - name: http
+      protocol: TCP
+      port: 8001
+      targetPort: 8001
+
+---
+# Replication Service — ClusterIP
+apiVersion: v1
+kind: Service
+metadata:
+  name: replication-service
+  namespace: mcdr
+  labels:
+    app: replication-service
+    app.kubernetes.io/part-of: multi-cloud-dr
+spec:
+  type: ClusterIP
+  selector:
+    app: replication-service
+  ports:
+    - name: http
+      protocol: TCP
+      port: 8002
+      targetPort: 8002
+
+---
+# Headless service for StatefulSets / direct pod addressing
+apiVersion: v1
+kind: Service
+metadata:
+  name: api-service-headless
+  namespace: mcdr
+  labels:
+    app: api-service
+spec:
+  type: ClusterIP
+  clusterIP: None   # Makes it headless
+  selector:
+    app: api-service
+  ports:
+    - port: 8000
+      targetPort: 8000
